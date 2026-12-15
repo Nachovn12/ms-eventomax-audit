@@ -1,5 +1,6 @@
 package cl.duoc.eventomax.audit;
 
+import cl.duoc.eventomax.audit.dto.KafkaEventEnvelope;
 import cl.duoc.eventomax.audit.security.AuditSecurityConfiguration;
 import tools.jackson.databind.ObjectMapper;
 import com.nimbusds.jose.JWSAlgorithm;
@@ -148,6 +149,7 @@ class AuditKafkaTests {
     }
 
     static final Map<String, Map<Integer, String>> TOPIC_PARTITION_THREADS = new ConcurrentHashMap<>();
+    private static final Set<String> TIMELINE_PROCESSED_EVENT_IDS = ConcurrentHashMap.newKeySet();
 
     @Autowired JdbcTemplate jdbc;
     @Autowired WebApplicationContext context;
@@ -162,6 +164,7 @@ class AuditKafkaTests {
     void setup() {
         verifyEffectiveKafkaAndDatabaseIsolation();
         TOPIC_PARTITION_THREADS.clear();
+        TIMELINE_PROCESSED_EVENT_IDS.clear();
         jdbc.execute("TRUNCATE audit_event, processed_event, production_timeline_snapshot RESTART IDENTITY");
         mvc = MockMvcBuilders.webAppContextSetup(context).apply(springSecurity()).build();
     }
@@ -413,8 +416,10 @@ class AuditKafkaTests {
                 .andExpect(jsonPath("$[0].actorDisplayName").value("Ignacio Valeria Nunez"));
 
         await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
-            Map<String, Object> snap = jdbc.queryForMap(
+            List<Map<String, Object>> snapshots = jdbc.queryForList(
                     "SELECT actor, actor_display_name FROM production_timeline_snapshot WHERE production_id = '77'");
+            assertThat(snapshots).hasSize(1);
+            Map<String, Object> snap = snapshots.get(0);
             assertThat(snap.get("actor")).isEqualTo(canonicalActor);
             assertThat(snap.get("actor_display_name")).isEqualTo("Ignacio Valeria Nunez");
         });
@@ -769,14 +774,22 @@ class AuditKafkaTests {
         send(newerJson);
         await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
             assertThat(count(newerId)).isEqualTo(1);
-            String status = jdbc.queryForObject(
-                    "SELECT current_status FROM production_timeline_snapshot WHERE production_id = ?",
-                    String.class, String.valueOf(productionId));
-            assertThat(status).isEqualTo("EN_MONTAJE");
+            assertThat(TIMELINE_PROCESSED_EVENT_IDS).contains(newerId);
+            List<Map<String, Object>> snapshots = jdbc.queryForList(
+                    "SELECT last_event_id, current_status FROM production_timeline_snapshot WHERE production_id = ?",
+                    String.valueOf(productionId));
+            assertThat(snapshots).hasSize(1);
+            Map<String, Object> snapshot = snapshots.get(0);
+            assertThat(snapshot.get("last_event_id")).isEqualTo(newerId);
+            assertThat(snapshot.get("current_status")).isEqualTo("EN_MONTAJE");
         });
 
         send(olderJson);
-        await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(count(olderId)).isEqualTo(1));
+        await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+            assertThat(count(olderId)).isEqualTo(1);
+            // Esperar al retorno exitoso del listener de timeline, no solo al registro en audit_event.
+            assertThat(TIMELINE_PROCESSED_EVENT_IDS).contains(olderId);
+        });
 
         // El evento antiguo se audita en audit_event, pero no sobreescribe el snapshot más reciente
         Map<String, Object> snap = jdbc.queryForMap(
@@ -970,6 +983,17 @@ class AuditKafkaTests {
                             .computeIfAbsent(record.topic(), ignored -> new ConcurrentHashMap<>())
                             .put(record.partition(), Thread.currentThread().getName());
                     return record;
+                }
+
+                @Override
+                public void success(ConsumerRecord<Object, Object> record,
+                                    Consumer<Object, Object> consumer) {
+                    // El listener ya retornó; la proyección transaccional debe haber terminado.
+                    if ("audit.timeline.test".equals(record.topic())
+                            && record.value() instanceof KafkaEventEnvelope envelope
+                            && envelope.getEventId() != null) {
+                        TIMELINE_PROCESSED_EVENT_IDS.add(envelope.getEventId().toString());
+                    }
                 }
             };
         }
