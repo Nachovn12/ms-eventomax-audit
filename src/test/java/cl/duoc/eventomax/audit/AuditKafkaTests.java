@@ -1,5 +1,6 @@
 package cl.duoc.eventomax.audit;
 
+import cl.duoc.eventomax.audit.dto.KafkaEventEnvelope;
 import cl.duoc.eventomax.audit.security.AuditSecurityConfiguration;
 import tools.jackson.databind.ObjectMapper;
 import com.nimbusds.jose.JWSAlgorithm;
@@ -9,14 +10,21 @@ import com.nimbusds.jose.jwk.RSAKey;
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
+import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.admin.TopicDescription;
+import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
+import org.apache.kafka.common.utils.Utils;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -26,6 +34,9 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
+import org.springframework.kafka.listener.ConcurrentMessageListenerContainer;
+import org.springframework.kafka.listener.RecordInterceptor;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.test.annotation.DirtiesContext;
@@ -44,6 +55,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -59,7 +71,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "eventomax.audit.kafka.timeline-topic=audit.timeline.test",
         "eventomax.audit.kafka.group-id=audit-test-group",
         "eventomax.audit.kafka.timeline-group-id=audit-timeline-test-group",
-        "eventomax.audit.kafka.auto-create-topics=true"
+        "eventomax.audit.kafka.auto-create-topics=false"
 })
 @ActiveProfiles("test")
 @Testcontainers
@@ -95,6 +107,7 @@ class AuditKafkaTests {
     @DynamicPropertySource
     static void dynamicProperties(DynamicPropertyRegistry r) {
         assertEphemeralContainersIsolatedBeforeContext();
+        createTestTopicsWithThreePartitions();
 
         r.add("DB_URL", POSTGRES::getJdbcUrl);
         r.add("DB_USER", POSTGRES::getUsername);
@@ -114,17 +127,44 @@ class AuditKafkaTests {
         r.add("ENTRA_AUDIENCE", () -> "audit-test");
     }
 
+    private static void createTestTopicsWithThreePartitions() {
+        List<String> topicNames = List.of(
+                "productions.events.test",
+                "audit.timeline.test",
+                "productions.events.test-audit-retry",
+                "productions.events.test-audit-dlt"
+        );
+        try (AdminClient admin = AdminClient.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
+            Set<String> existing = admin.listTopics().names().get(15, TimeUnit.SECONDS);
+            List<NewTopic> missing = topicNames.stream()
+                    .filter(name -> !existing.contains(name))
+                    .map(name -> new NewTopic(name, 3, (short) 1))
+                    .toList();
+            if (!missing.isEmpty()) {
+                admin.createTopics(missing).all().get(15, TimeUnit.SECONDS);
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("No se pudieron crear los tópicos de prueba con 3 particiones", e);
+        }
+    }
+
+    static final Map<String, Map<Integer, String>> TOPIC_PARTITION_THREADS = new ConcurrentHashMap<>();
+    private static final Set<String> TIMELINE_PROCESSED_EVENT_IDS = ConcurrentHashMap.newKeySet();
+
     @Autowired JdbcTemplate jdbc;
     @Autowired WebApplicationContext context;
     @Autowired org.springframework.core.env.Environment environment;
     @Autowired org.springframework.kafka.core.ConsumerFactory<?, ?> consumerFactory;
     @Autowired org.springframework.kafka.core.KafkaTemplate<String, Object> auditRetryKafkaTemplate;
+    @Autowired KafkaListenerEndpointRegistry kafkaListenerEndpointRegistry;
     MockMvc mvc;
     private final ObjectMapper mapper = new ObjectMapper();
 
     @BeforeEach
     void setup() {
         verifyEffectiveKafkaAndDatabaseIsolation();
+        TOPIC_PARTITION_THREADS.clear();
+        TIMELINE_PROCESSED_EVENT_IDS.clear();
         jdbc.execute("TRUNCATE audit_event, processed_event, production_timeline_snapshot RESTART IDENTITY");
         mvc = MockMvcBuilders.webAppContextSetup(context).apply(springSecurity()).build();
     }
@@ -376,8 +416,10 @@ class AuditKafkaTests {
                 .andExpect(jsonPath("$[0].actorDisplayName").value("Ignacio Valeria Nunez"));
 
         await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
-            Map<String, Object> snap = jdbc.queryForMap(
+            List<Map<String, Object>> snapshots = jdbc.queryForList(
                     "SELECT actor, actor_display_name FROM production_timeline_snapshot WHERE production_id = '77'");
+            assertThat(snapshots).hasSize(1);
+            Map<String, Object> snap = snapshots.get(0);
             assertThat(snap.get("actor")).isEqualTo(canonicalActor);
             assertThat(snap.get("actor_display_name")).isEqualTo("Ignacio Valeria Nunez");
         });
@@ -642,6 +684,185 @@ class AuditKafkaTests {
                 .andExpect(jsonPath("$[0].source").value("ms-eventomax-productions"));
     }
 
+    @Test
+    void distributesThreePartitionsAcrossDistinctThreadsForAuditAndTimelineWithoutMultiplyingRetryThreads() throws Exception {
+        List<String> expectedTopics = List.of(
+                "productions.events.test",
+                "audit.timeline.test",
+                "productions.events.test-audit-retry",
+                "productions.events.test-audit-dlt"
+        );
+        try (AdminClient admin = AdminClient.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
+            Map<String, TopicDescription> descriptions = admin.describeTopics(expectedTopics)
+                    .allTopicNames().get(15, TimeUnit.SECONDS);
+            for (String topic : expectedTopics) {
+                assertThat(descriptions.get(topic)).isNotNull();
+                assertThat(descriptions.get(topic).partitions()).hasSize(3);
+            }
+        }
+
+        ConcurrentMessageListenerContainer<?, ?> mainContainer = findContainerByGroup("audit-test-group");
+        ConcurrentMessageListenerContainer<?, ?> timelineContainer = findContainerByGroup("audit-timeline-test-group");
+        ConcurrentMessageListenerContainer<?, ?> retryContainer = findContainerByGroup("audit-test-group-audit-retry");
+
+        assertThat(mainContainer.getConcurrency()).isEqualTo(3);
+        assertThat(mainContainer.getContainers()).hasSize(3);
+        assertThat(timelineContainer.getConcurrency()).isEqualTo(3);
+        assertThat(timelineContainer.getContainers()).hasSize(3);
+        assertThat(retryContainer.getConcurrency()).isEqualTo(1);
+        assertThat(retryContainer.getContainers()).hasSize(1);
+
+        // Esperar a que los 3 hilos de ambos grupos tengan las 3 particiones asignadas antes de enviar eventos
+        awaitAllThreePartitionsAssigned(mainContainer, "productions.events.test");
+        awaitAllThreePartitionsAssigned(timelineContainer, "audit.timeline.test");
+        await().atMost(Duration.ofSeconds(30)).untilAsserted(() ->
+                assertThat(retryContainer.getAssignedPartitions()).hasSize(3));
+
+        // Buscar 3 productionId cuyas keys hash (murmur2 % 3) caigan en particiones 0, 1 y 2 de audit.timeline.test
+        long[] productionIdsByTimelinePartition = findProductionIdsForThreePartitions();
+        List<String> eventIds = List.of(
+                UUID.randomUUID().toString(),
+                UUID.randomUUID().toString(),
+                UUID.randomUUID().toString()
+        );
+
+        var producerProps = Map.<String, Object>of(
+                ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers(),
+                ProducerConfig.ACKS_CONFIG, "all");
+        try (var producer = new KafkaProducer<String, String>(producerProps, new StringSerializer(), new StringSerializer())) {
+            for (int partition = 0; partition < 3; partition++) {
+                long productionId = productionIdsByTimelinePartition[partition];
+                String payload = statusChangedJson(eventIds.get(partition), productionId, "SOLICITADO", "CONFIRMADO");
+                producer.send(new ProducerRecord<>(
+                        "productions.events.test", partition, String.valueOf(productionId), payload))
+                        .get(10, TimeUnit.SECONDS);
+            }
+        }
+
+        await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+            for (int i = 0; i < 3; i++) {
+                assertThat(count(eventIds.get(i))).isEqualTo(1);
+                Integer snaps = jdbc.queryForObject(
+                        "SELECT count(*) FROM production_timeline_snapshot WHERE production_id = ?",
+                        Integer.class, String.valueOf(productionIdsByTimelinePartition[i]));
+                assertThat(snaps).isEqualTo(1);
+            }
+            assertThat(TOPIC_PARTITION_THREADS.getOrDefault("productions.events.test", Map.of())).hasSize(3);
+            assertThat(TOPIC_PARTITION_THREADS.getOrDefault("audit.timeline.test", Map.of())).hasSize(3);
+        });
+
+        Map<Integer, String> mainThreads = TOPIC_PARTITION_THREADS.get("productions.events.test");
+        assertThat(mainThreads.keySet()).containsExactlyInAnyOrder(0, 1, 2);
+        assertThat(Set.copyOf(mainThreads.values())).hasSize(3);
+
+        Map<Integer, String> timelineThreads = TOPIC_PARTITION_THREADS.get("audit.timeline.test");
+        assertThat(timelineThreads.keySet()).containsExactlyInAnyOrder(0, 1, 2);
+        assertThat(Set.copyOf(timelineThreads.values())).hasSize(3);
+    }
+
+    @Test
+    void monotonicSnapshotIgnoresOlderEventArrivingAfterNewerEvent() throws Exception {
+        long productionId = 8801L;
+        String olderId = UUID.randomUUID().toString();
+        String newerId = UUID.randomUUID().toString();
+        Instant t1 = Instant.parse("2026-12-01T10:00:00Z");
+        Instant t2 = Instant.parse("2026-12-01T10:05:00Z");
+
+        String newerJson = statusChangedJsonWithTimestamp(newerId, productionId, "CONFIRMADO", "EN_MONTAJE", t2);
+        String olderJson = statusChangedJsonWithTimestamp(olderId, productionId, "SOLICITADO", "CONFIRMADO", t1);
+
+        send(newerJson);
+        await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+            assertThat(count(newerId)).isEqualTo(1);
+            assertThat(TIMELINE_PROCESSED_EVENT_IDS).contains(newerId);
+            List<Map<String, Object>> snapshots = jdbc.queryForList(
+                    "SELECT last_event_id, current_status FROM production_timeline_snapshot WHERE production_id = ?",
+                    String.valueOf(productionId));
+            assertThat(snapshots).hasSize(1);
+            Map<String, Object> snapshot = snapshots.get(0);
+            assertThat(snapshot.get("last_event_id")).isEqualTo(newerId);
+            assertThat(snapshot.get("current_status")).isEqualTo("EN_MONTAJE");
+        });
+
+        send(olderJson);
+        await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+            assertThat(count(olderId)).isEqualTo(1);
+            // Esperar al retorno exitoso del listener de timeline, no solo al registro en audit_event.
+            assertThat(TIMELINE_PROCESSED_EVENT_IDS).contains(olderId);
+        });
+
+        // El evento antiguo se audita en audit_event, pero no sobreescribe el snapshot más reciente
+        Map<String, Object> snap = jdbc.queryForMap(
+                "SELECT last_event_id, current_status FROM production_timeline_snapshot WHERE production_id = ?",
+                String.valueOf(productionId));
+        assertThat(snap.get("last_event_id")).isEqualTo(newerId);
+        assertThat(snap.get("current_status")).isEqualTo("EN_MONTAJE");
+    }
+
+    private ConcurrentMessageListenerContainer<?, ?> findContainerByGroup(String groupId) {
+        return kafkaListenerEndpointRegistry.getListenerContainers().stream()
+                .filter(ConcurrentMessageListenerContainer.class::isInstance)
+                .map(c -> (ConcurrentMessageListenerContainer<?, ?>) c)
+                .filter(c -> groupId.equals(c.getContainerProperties().getGroupId()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("No se encontró container para groupId=" + groupId));
+    }
+
+    private void awaitAllThreePartitionsAssigned(ConcurrentMessageListenerContainer<?, ?> container, String expectedTopic) {
+        await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+            assertThat(container.getContainers())
+                    .allSatisfy(child -> assertThat(child.getAssignedPartitions()).hasSize(1));
+            Set<Integer> partitions = new HashSet<>();
+            for (var child : container.getContainers()) {
+                for (TopicPartition tp : child.getAssignedPartitions()) {
+                    assertThat(tp.topic()).isEqualTo(expectedTopic);
+                    partitions.add(tp.partition());
+                }
+            }
+            assertThat(partitions).containsExactlyInAnyOrder(0, 1, 2);
+        });
+    }
+
+    private static long[] findProductionIdsForThreePartitions() {
+        long[] ids = new long[3];
+        Arrays.fill(ids, -1L);
+        for (long candidate = 9300L; candidate < 9500L; candidate++) {
+            int p = Utils.toPositive(Utils.murmur2(String.valueOf(candidate).getBytes(StandardCharsets.UTF_8))) % 3;
+            if (ids[p] < 0) {
+                ids[p] = candidate;
+            }
+            if (ids[0] >= 0 && ids[1] >= 0 && ids[2] >= 0) {
+                return ids;
+            }
+        }
+        throw new IllegalStateException("No se encontraron 3 keys para particiones distintas");
+    }
+
+    private static String statusChangedJsonWithTimestamp(
+            String eventId, long productionId, String prevStatus, String newStatus, Instant occurredAt) {
+        return """
+            {
+              "schemaVersion": "1.0",
+              "eventId": "%s",
+              "type": "ProductionStatusChanged",
+              "timestamp": "%s",
+              "traceId": null,
+              "correlationId": null,
+              "actor": "actor-lifecycle",
+              "payload": {
+                "productionId": %d,
+                "organizerId": "org-1",
+                "productionName": "Lifecycle Event",
+                "previousStatus": "%s",
+                "newStatus": "%s",
+                "scheduledAt": "2026-10-19T02:05:51.255344",
+                "location": "Main Stage",
+                "occurredAt": "%s"
+              }
+            }
+            """.formatted(eventId, occurredAt, productionId, prevStatus, newStatus, occurredAt).strip();
+    }
+
     private void assertDlt(String payload, boolean raw) throws Exception {
         verifyEffectiveKafkaAndDatabaseIsolation();
         Map<String,Object> props = new HashMap<>();
@@ -749,6 +970,32 @@ class AuditKafkaTests {
             var decoder = NimbusJwtDecoder.withPublicKey(KEY.toRSAPublicKey()).build();
             decoder.setJwtValidator(AuditSecurityConfiguration.tokenValidator("https://issuer.invalid/test", "audit-test"));
             return decoder;
+        }
+
+        @Bean
+        RecordInterceptor<Object, Object> partitionThreadTrackingInterceptor() {
+            return new RecordInterceptor<>() {
+                @Override
+                public ConsumerRecord<Object, Object> intercept(
+                        ConsumerRecord<Object, Object> record,
+                        Consumer<Object, Object> consumer) {
+                    TOPIC_PARTITION_THREADS
+                            .computeIfAbsent(record.topic(), ignored -> new ConcurrentHashMap<>())
+                            .put(record.partition(), Thread.currentThread().getName());
+                    return record;
+                }
+
+                @Override
+                public void success(ConsumerRecord<Object, Object> record,
+                                    Consumer<Object, Object> consumer) {
+                    // El listener ya retornó; la proyección transaccional debe haber terminado.
+                    if ("audit.timeline.test".equals(record.topic())
+                            && record.value() instanceof KafkaEventEnvelope envelope
+                            && envelope.getEventId() != null) {
+                        TIMELINE_PROCESSED_EVENT_IDS.add(envelope.getEventId().toString());
+                    }
+                }
+            };
         }
     }
 }
