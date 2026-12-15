@@ -47,9 +47,14 @@ public class ProductionEventConsumer {
             dltTopicSuffix = "-audit-dlt",
             dltStrategy = DltStrategy.FAIL_ON_ERROR,
             autoCreateTopics = "${eventomax.audit.kafka.auto-create-topics:false}",
-            autoStartDltHandler = "false"
+            autoStartDltHandler = "false",
+            concurrency = "${eventomax.audit.kafka.retry-concurrency:1}"
     )
-    @KafkaListener(topics = "${eventomax.audit.kafka.topic}", groupId = "${eventomax.audit.kafka.group-id}")
+    @KafkaListener(
+            topics = "${eventomax.audit.kafka.topic}",
+            groupId = "${eventomax.audit.kafka.group-id}",
+            concurrency = "${eventomax.audit.kafka.concurrency:3}"
+    )
     public void consume(KafkaEventEnvelope envelope, @Header(KafkaHeaders.RECEIVED_TOPIC) String topic) {
         validateEnvelope(envelope);
         validatePayload(envelope);

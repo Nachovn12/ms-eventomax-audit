@@ -28,7 +28,8 @@ public class TimelineEventConsumer {
 
     @KafkaListener(
             topics = "${eventomax.audit.kafka.timeline-topic:${eventomax.audit.kafka.topic.timeline:audit.timeline}}",
-            groupId = "${eventomax.audit.kafka.timeline-group-id:audit-timeline-group}"
+            groupId = "${eventomax.audit.kafka.timeline-group-id:audit-timeline-group}",
+            concurrency = "${eventomax.audit.kafka.timeline-concurrency:3}"
     )
     public void consumeTimeline(
             KafkaEventEnvelope envelope,

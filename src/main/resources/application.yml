@@ -61,6 +61,9 @@ eventomax:
       timeline-topic: ${AUDIT_KAFKA_TIMELINE_TOPIC:audit.timeline}
       group-id: ${AUDIT_KAFKA_GROUP_ID:audit-group}
       timeline-group-id: ${AUDIT_KAFKA_TIMELINE_GROUP_ID:audit-timeline-group}
+      concurrency: ${AUDIT_KAFKA_CONCURRENCY:3}
+      timeline-concurrency: ${AUDIT_TIMELINE_KAFKA_CONCURRENCY:3}
+      retry-concurrency: ${AUDIT_RETRY_KAFKA_CONCURRENCY:1}
       auto-create-topics: false
 
 management:

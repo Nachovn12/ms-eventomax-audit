@@ -93,7 +93,16 @@ flowchart TB
 | `DB_URL` / `DB_USER` / `DB_PASSWORD` | `jdbc:postgresql://<HOST>:5432/eventomax?currentSchema=audit` | Conexión PostgreSQL y esquema `audit` |
 | `KAFKA_BOOTSTRAP_SERVERS` | `ec2-kafka:9092` | Brokers del clúster Apache Kafka |
 | `AUDIT_KAFKA_ENABLED` | `true` (con Kafka activo) / `false` (solo consulta DB) | Habilita los consumidores y el reenvío a `audit.timeline` |
+| `AUDIT_KAFKA_CONCURRENCY` | `3` | Hilos internos para `audit-group` en `productions.events` (`>= 1`, configurable) |
+| `AUDIT_TIMELINE_KAFKA_CONCURRENCY` | `3` | Hilos internos para `audit-timeline-group` en `audit.timeline` (`>= 1`, configurable) |
+| `AUDIT_RETRY_KAFKA_CONCURRENCY` | `1` | Hilos para listeners de retry `@RetryableTopic` (`>= 1`, evita multiplicar hilos) |
 | `ENTRA_ISSUER_URI` / `ENTRA_AUDIENCE` | `https://login.microsoftonline.com/<TENANT>/v2.0` | Validación JWT Entra ID |
+
+### Concurrencia Kafka, `@RetryableTopic` y pool PostgreSQL
+
+* **Balanceo sin multiplicar hilos:** `ProductionEventConsumer` (`audit-group`) y `TimelineEventConsumer` (`audit-timeline-group`) configuran su concurrencia de forma independiente (`3` por defecto para las 3 particiones de `productions.events` y `audit.timeline`). `@RetryableTopic` fija explícitamente `concurrency` mediante `AUDIT_RETRY_KAFKA_CONCURRENCY` (`1` por defecto) y mantiene `autoStartDltHandler = "false"` (`0` hilos activos en DLT), evitando heredar `3` hilos adicionales en cada tópico de retry.
+* **Concurrencia interna ≠ réplicas Docker:** estos parámetros crean hilos dentro de **un único contenedor**; si el total de consumidores en un grupo supera las 3 particiones del tópico, los consumidores sobrantes quedan ociosos.
+* **Impacto en pool PostgreSQL y orden ante reintentos:** con ambos consumidores en `3` y retry en `1`, el pico normal es de **~6 conexiones** simultáneas a PostgreSQL y hasta **~8** si coinciden reintentos, dentro del pool HikariCP por defecto de **10 conexiones** (dejando margen para endpoints REST y `mem_limit: 512m`). Ambas variables siguen siendo configurables por entorno (por ejemplo, bajar `AUDIT_TIMELINE_KAFKA_CONCURRENCY=1` si se requiere menor uso de BD). Ante un reintento no bloqueante, `production_timeline_snapshot` protege contra regresiones de estado mediante `WHERE EXCLUDED.last_occurred_at >= production_timeline_snapshot.last_occurred_at`.
 
 ```bash
 # Ejecutar suite completa con PostgreSQL Testcontainers y Embedded Kafka
